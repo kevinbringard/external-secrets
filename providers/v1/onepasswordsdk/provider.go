@@ -20,6 +20,8 @@ package onepasswordsdk
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"time"
@@ -70,16 +72,25 @@ type SecretsClient struct {
 	cache        *expirable.LRU[string, []byte]
 }
 
+// newSDKClient builds the 1Password SDK client; a variable so tests can stub it.
+var newSDKClient = onepassword.NewClient
+
+// clientVersion is the version a cached client is kept under: the store's
+// resourceVersion and a digest of the service account token. The token Secret
+// isn't part of the store object, so without it a rotated token (written to
+// that Secret by an ExternalSecret, for example) would never reach a cached
+// client, which keeps signing in with the old token until it expires.
+func clientVersion(storeResourceVersion, token string) string {
+	sum := sha256.Sum256([]byte(token))
+	return storeResourceVersion + "/" + hex.EncodeToString(sum[:8])
+}
+
 // NewClient will create a new client.
 func (p *Provider) NewClient(ctx context.Context, store esv1.GenericStore, kube client.Client, namespace string) (esv1.SecretsClient, error) {
 	key := cache.Key{
 		Name:      store.GetObjectMeta().Name,
 		Namespace: namespace,
 		Kind:      store.GetTypeMeta().Kind,
-	}
-
-	if cachedClient, ok := p.clientCache.Get(store.GetObjectMeta().ResourceVersion, key); ok {
-		return cachedClient, nil
 	}
 
 	config := store.GetSpec().Provider.OnePasswordSDK
@@ -94,6 +105,11 @@ func (p *Provider) NewClient(ctx context.Context, store esv1.GenericStore, kube 
 		return nil, err
 	}
 
+	version := clientVersion(store.GetObjectMeta().ResourceVersion, serviceAccountToken)
+	if cachedClient, ok := p.clientCache.Get(version, key); ok {
+		return cachedClient, nil
+	}
+
 	if config.IntegrationInfo == nil {
 		config.IntegrationInfo = &esv1.IntegrationInfo{
 			Name:    "1Password SDK",
@@ -101,7 +117,7 @@ func (p *Provider) NewClient(ctx context.Context, store esv1.GenericStore, kube 
 		}
 	}
 
-	c, err := onepassword.NewClient(
+	c, err := newSDKClient(
 		ctx,
 		onepassword.WithServiceAccountToken(serviceAccountToken),
 		onepassword.WithIntegrationInfo(config.IntegrationInfo.Name, config.IntegrationInfo.Version),
@@ -144,7 +160,7 @@ func (p *Provider) NewClient(ctx context.Context, store esv1.GenericStore, kube 
 		sc.cache = expirable.NewLRU[string, []byte](maxSize, nil, ttl)
 	}
 
-	p.clientCache.Add(store.GetObjectMeta().ResourceVersion, key, sc)
+	p.clientCache.Add(version, key, sc)
 
 	return sc, nil
 }
